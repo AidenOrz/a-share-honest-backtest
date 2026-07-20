@@ -1,0 +1,24 @@
+[build-system]
+requires = ["setuptools>=69"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "a-share-honest-backtest"
+version = "2.0.0"
+description = "Accounting-honest event-driven backtest engine for A-share breakout strategies"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "numpy>=1.26",
+    "pandas>=2.0",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8.0"]
+
+[tool.setuptools]
+py-modules = ["config", "data", "engine", "metrics", "signals", "run"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra"
