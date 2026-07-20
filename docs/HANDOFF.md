@@ -23,6 +23,12 @@
 - 不触碰 `artifacts/mx_main_netflow/`，采集由另一窗口负责。
 - 根工作区有 3,000+ 个 K 线/施工改动，任何 Git 提交必须限定路径。
 
+## Git 状态
+
+- 独立仓库已发布：`AidenOrz/a-share-honest-backtest`，`main` 当前为 `38df2ec`，Release 为 `v2.0.0`。
+- v6 GitHub `v6` 已发布迁移文档提交 `87acabb`。
+- 本地 v6 checkout 与远端是历史重写后的不同提交链；本地保留 `7a04a96` 和用户未跟踪研究文件。不要对本地 v6 使用 reset/强推；需要继续发布时用远端 worktree 或先人工合并。
+
 ## 后续建议
 
 - 若 v6.1 采用引擎 `2.0`，先预注册新口径和验证数据边界。
