@@ -14,15 +14,16 @@ import config
 import data
 
 
-def load_selector():
+def load_selector(path: str | None = None):
     """动态加载 v5.5 MomentumVPSelector, 不改动其源码"""
-    if not config.SELECTOR_PATH:
+    selector_path = path or config.SELECTOR_PATH
+    if not selector_path:
         raise FileNotFoundError(
             "v5.5 selector not found; set V55_SELECTOR_PATH or place the v6 vendor directory "
             "beside honest_backtest"
         )
     spec = importlib.util.spec_from_file_location(
-        "momentum_vp_selector_v55", config.SELECTOR_PATH
+        "momentum_vp_selector_v55", selector_path
     )
     module = importlib.util.module_from_spec(spec)
     sys.modules[spec.name] = module
