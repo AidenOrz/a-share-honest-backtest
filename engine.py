@@ -7,10 +7,12 @@
   4. 净值曲线交给 metrics.py 做绩效统计和基准对比
 
 时序: 信号在 T 日收盘产生 → T+1 开盘价入场。
-主循环每个交易日: 先检查旧持仓退出 → 再按昨日信号入场 → 收盘MTM记净值。
+主循环每个交易日: 用昨日收盘状态定风险 → 按昨日信号开盘入场 → 检查旧持仓退出 → 收盘MTM记净值。
 入场决策只能使用信号日收盘和入场日开盘已知信息。
 """
 from dataclasses import dataclass
+import math
+from typing import Callable
 
 import pandas as pd
 
@@ -45,6 +47,14 @@ class Position:
             self.last_close = self.entry_price
         if self.exit_notes is None:
             self.exit_notes = []
+
+
+@dataclass(frozen=True)
+class RiskContext:
+    date: pd.Timestamp
+    previous_equity: float
+    previous_peak: float
+    previous_drawdown: float
 
 
 def buy_cost(price: float, shares: int) -> float:
@@ -223,9 +233,16 @@ def _index_by_date(cache: dict) -> dict:
     return indexed
 
 
-def run_backtest(strategy_name: str, signals_df, cache: dict,
-                 calendar: list, verbose: bool = True,
-                 regime_ok: set = None) -> dict:
+def run_backtest(
+    strategy_name: str,
+    signals_df,
+    cache: dict,
+    calendar: list,
+    verbose: bool = True,
+    regime_ok: set = None,
+    stop_atr_multiplier: float | None = None,
+    risk_multiplier_fn: Callable[[RiskContext], float] | None = None,
+) -> dict:
     """运行单套止盈策略的组合回测
 
     Args:
@@ -234,6 +251,8 @@ def run_backtest(strategy_name: str, signals_df, cache: dict,
         cache: {code: {"df","name"}} 已含指标和摩擦标记
         calendar: 统一交易日历(升序 Timestamp 列表)
         regime_ok: 信号日收盘允许开新仓的日期集合; None=不过滤
+        stop_atr_multiplier: ATR止损倍数; None=使用配置默认值
+        risk_multiplier_fn: 只接收上一交易日收盘状态的风险倍率回调; None=1.0
 
     Returns:
         {"equity_curve": [(date,equity)], "trades": [dict], "strategy": name}
@@ -248,7 +267,14 @@ def run_backtest(strategy_name: str, signals_df, cache: dict,
             "open_positions": [],
             "final_cash": config.INITIAL_CAPITAL,
             "final_equity": config.INITIAL_CAPITAL,
+            "risk_states": [],
         }
+
+    atr_multiplier = float(
+        config.MIN_STOP_ATR_MULT if stop_atr_multiplier is None else stop_atr_multiplier
+    )
+    if not math.isfinite(atr_multiplier) or atr_multiplier <= 0:
+        raise ValueError("stop_atr_multiplier must be finite and positive")
 
     p = config.EXIT_PARAMS[strategy_name]
     exit_func = EXIT_FUNCS[strategy_name]
@@ -266,6 +292,7 @@ def run_backtest(strategy_name: str, signals_df, cache: dict,
     positions: list[Position] = []
     closed_trades = []
     equity_curve = []
+    risk_states = []
 
     def get_bar(code, date):
         rec = indexed.get(code)
@@ -278,47 +305,28 @@ def run_backtest(strategy_name: str, signals_df, cache: dict,
 
     for di, T in enumerate(calendar):
         prev_date = calendar[di - 1] if di > 0 else None
+        previous_equity = equity_curve[-1][1] if equity_curve else float(config.INITIAL_CAPITAL)
+        previous_peak = max(
+            [float(config.INITIAL_CAPITAL), *(value for _, value in equity_curve)]
+        )
+        previous_drawdown = previous_equity / previous_peak - 1.0
+        risk_context = RiskContext(
+            date=T,
+            previous_equity=float(previous_equity),
+            previous_peak=float(previous_peak),
+            previous_drawdown=float(previous_drawdown),
+        )
+        risk_multiplier = 1.0 if risk_multiplier_fn is None else float(risk_multiplier_fn(risk_context))
+        if not math.isfinite(risk_multiplier) or risk_multiplier < 0:
+            raise ValueError("risk_multiplier_fn must return a finite non-negative value")
 
-        # 1. 现有持仓退出检查 (用 T 日 bar)
-        still_open = []
-        for pos in positions:
-            bar, df, idx = get_bar(pos.code, T)
-            if bar is None:
-                still_open.append(pos)  # 停牌, 保留
-                continue
-            pos.holding_days += 1
-            pos.last_close = bar["close"]
-            if bar["close"] > pos.highest_close:
-                pos.highest_close = bar["close"]
-            df_slice = df.iloc[: idx + 1]
-            result = exit_func(pos, bar, df_slice, p)
-            if result == "blocked" or result is None:
-                still_open.append(pos)
-                continue
-            action, raw_price, reason, sell_shares = result
-            fill = exit_fill_price(raw_price)
-            sell_shares = min(sell_shares, pos.remaining_shares)
-            proceeds = sell_proceeds(fill, sell_shares)
-            cash += proceeds
-            pos.realized_proceeds += proceeds
-            pos.remaining_shares -= sell_shares
-            pos.exit_notes.append((reason, round(fill, 3), sell_shares))
-            if action == "all" or pos.remaining_shares < 100:
-                # 剩余不足1手也一并了结
-                if pos.remaining_shares > 0:
-                    extra = sell_proceeds(fill, pos.remaining_shares)
-                    cash += extra
-                    pos.realized_proceeds += extra
-                    pos.remaining_shares = 0
-                closed_trades.append(_close_record(pos, T, fill, reason))
-            else:
-                still_open.append(pos)
-        positions = still_open
-
-        # 2. 新信号入场 (T-1 日信号, 今日 T 开盘成交)
+        # 1. 新信号入场 (T-1 日信号, 今日 T 开盘成交)。旧持仓今日即使退出，
+        # 其槽位和回款在开盘时仍未知，不能资助本轮入场。
+        opening_positions = list(positions)
         # 大盘环境过滤必须使用信号日收盘状态；T日收盘在开盘入场时尚不可知。
         regime_allows = (regime_ok is None) or (prev_date in regime_ok)
         day_sigs = signals_by_date.get(prev_date, []) if (prev_date is not None and regime_allows) else []
+        entries = 0
         for s in day_sigs:
             if len(positions) >= config.MAX_POSITIONS:
                 break
@@ -353,7 +361,7 @@ def run_backtest(strategy_name: str, signals_df, cache: dict,
 
             # 止损距离至少为1.5×ATR（从入场价算）
             if atr > 0:
-                stop = fill - config.MIN_STOP_ATR_MULT * atr
+                stop = fill - atr_multiplier * atr
             else:
                 # ATR缺失时fallback：入场价的96%（4%止损）
                 stop = fill * (1 - config.MIN_STOP_PCT)
@@ -374,7 +382,7 @@ def run_backtest(strategy_name: str, signals_df, cache: dict,
                     current_bar, _, _ = get_bar(pp.code, T)
                     known_price = current_bar["open"] if current_bar is not None else pp.last_close
                     equity_now += pp.remaining_shares * known_price
-                risk_budget = equity_now * config.RISK_PER_TRADE
+                risk_budget = equity_now * config.RISK_PER_TRADE * risk_multiplier
                 shares = _round_lot(int(risk_budget / (fill - stop)))
                 max_shares_by_weight = _round_lot(int(equity_now * config.MAX_POS_WEIGHT / fill))
                 if max_shares_by_weight > 0:
@@ -397,6 +405,43 @@ def run_backtest(strategy_name: str, signals_df, cache: dict,
                 R=fill - stop, shares=shares, grade=s["signal"],
                 cost_basis=cost, last_close=fill,
             ))
+            entries += 1
+
+        # 2. 只检查开盘前已经持有的仓位。今日新仓从下一交易日开始接受退出检查。
+        still_open = []
+        for pos in opening_positions:
+            bar, df, idx = get_bar(pos.code, T)
+            if bar is None:
+                still_open.append(pos)  # 停牌, 保留
+                continue
+            pos.holding_days += 1
+            pos.last_close = bar["close"]
+            if bar["close"] > pos.highest_close:
+                pos.highest_close = bar["close"]
+            df_slice = df.iloc[: idx + 1]
+            result = exit_func(pos, bar, df_slice, p)
+            if result == "blocked" or result is None:
+                still_open.append(pos)
+                continue
+            action, raw_price, reason, sell_shares = result
+            fill = exit_fill_price(raw_price)
+            sell_shares = min(sell_shares, pos.remaining_shares)
+            proceeds = sell_proceeds(fill, sell_shares)
+            cash += proceeds
+            pos.realized_proceeds += proceeds
+            pos.remaining_shares -= sell_shares
+            pos.exit_notes.append((reason, round(fill, 3), sell_shares))
+            if action == "all" or pos.remaining_shares < 100:
+                if pos.remaining_shares > 0:
+                    extra = sell_proceeds(fill, pos.remaining_shares)
+                    cash += extra
+                    pos.realized_proceeds += extra
+                    pos.remaining_shares = 0
+                closed_trades.append(_close_record(pos, T, fill, reason))
+            else:
+                still_open.append(pos)
+        new_positions = positions[len(opening_positions):]
+        positions = still_open + new_positions
 
         # 3. 收盘盯市 (MTM): 记录当日总权益
         mtm = cash
@@ -407,6 +452,17 @@ def run_backtest(strategy_name: str, signals_df, cache: dict,
             price = pos.last_close
             mtm += pos.remaining_shares * price
         equity_curve.append((T, mtm))
+        risk_states.append(
+            {
+                "date": T,
+                "previous_equity": risk_context.previous_equity,
+                "previous_peak": risk_context.previous_peak,
+                "previous_drawdown": risk_context.previous_drawdown,
+                "risk_multiplier": risk_multiplier,
+                "entries": entries,
+                "closing_equity": mtm,
+            }
+        )
 
         if verbose and (di % 100 == 0 or di == len(calendar) - 1):
             print(f"  [{di+1}/{len(calendar)}] {T.date()} 权益={mtm:,.0f} "
@@ -443,6 +499,7 @@ def run_backtest(strategy_name: str, signals_df, cache: dict,
         "open_positions": terminal_open,
         "final_cash": cash,
         "final_equity": final_equity,
+        "risk_states": risk_states,
     }
 
 

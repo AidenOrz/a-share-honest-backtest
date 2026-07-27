@@ -19,7 +19,7 @@ WORK_DIR = os.environ.get(
 KLINE_DIR = os.path.join(WORK_DIR, "a-share-kline-data")
 OUTPUT_DIR = os.path.join(PROJECT_DIR, "output")
 
-ENGINE_SEMANTICS_VERSION = "2.0"
+ENGINE_SEMANTICS_VERSION = "2.1"
 
 # v5.5 选股器路径 (复用其评分逻辑, 不改动)
 _SELECTOR_CANDIDATES = [

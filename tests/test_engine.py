@@ -210,3 +210,137 @@ def test_gap_filter_uses_raw_open_before_slippage(monkeypatch) -> None:
     )
 
     assert len(result["trades"]) == 1
+
+
+def _replacement_scenario() -> tuple[pd.DatetimeIndex, dict, pd.DataFrame]:
+    dates = pd.to_datetime(["2025-01-02", "2025-01-03", "2025-01-06"])
+    cache = {
+        "000001": {
+            "name": "旧持仓",
+            "df": _bars(
+                [
+                    {"date": dates[0], "open": 10, "high": 10.2, "low": 9.8, "close": 10, "atr": 0.5},
+                    {"date": dates[1], "open": 10, "high": 10.2, "low": 9.8, "close": 10, "atr": 0.5},
+                    {
+                        "date": dates[2],
+                        "open": 10,
+                        "high": 10.1,
+                        "low": 8.9,
+                        "close": 9,
+                        "atr": 0.5,
+                        "ema_60": 9.5,
+                    },
+                ]
+            ),
+        },
+        "000002": {
+            "name": "新信号",
+            "df": _bars(
+                [
+                    {"date": dates[1], "open": 10, "high": 10.2, "low": 9.8, "close": 10, "atr": 0.5},
+                    {"date": dates[2], "open": 10, "high": 10.2, "low": 9.8, "close": 10, "atr": 0.5},
+                ]
+            ),
+        },
+    }
+    signals = pd.DataFrame(
+        [
+            _signal("2025-01-02", "000001"),
+            _signal("2025-01-03", "000002"),
+        ]
+    )
+    return dates, cache, signals
+
+
+def test_same_day_exit_does_not_release_opening_slot(monkeypatch) -> None:
+    monkeypatch.setattr(config, "MAX_POSITIONS", 1)
+    dates, cache, signals = _replacement_scenario()
+
+    result = engine.run_backtest("C", signals, cache, list(dates), verbose=False)
+
+    assert [trade["code"] for trade in result["trades"]] == ["000001"]
+    assert result["risk_states"][-1]["entries"] == 0
+
+
+def test_same_day_exit_proceeds_cannot_fund_opening_entry(monkeypatch) -> None:
+    monkeypatch.setattr(config, "MAX_POSITIONS", 2)
+    monkeypatch.setattr(config, "EQUAL_WEIGHT_AMOUNT", 99_000)
+    dates, cache, signals = _replacement_scenario()
+
+    result = engine.run_backtest("C", signals, cache, list(dates), verbose=False)
+
+    assert [trade["code"] for trade in result["trades"]] == ["000001"]
+    assert result["risk_states"][-1]["entries"] == 0
+
+
+def test_risk_callback_receives_only_previous_close_state() -> None:
+    dates = pd.to_datetime(["2025-01-02", "2025-01-03", "2025-01-06"])
+    cache = {
+        "000001": {
+            "name": "风险上下文",
+            "df": _bars(
+                [
+                    {"date": dates[0], "open": 10, "high": 10.2, "low": 9.8, "close": 10, "atr": 0.5},
+                    {"date": dates[1], "open": 10, "high": 12.2, "low": 9.8, "close": 12, "atr": 0.5},
+                    {"date": dates[2], "open": 12, "high": 12.2, "low": 11.8, "close": 12, "atr": 0.5},
+                ]
+            ),
+        }
+    }
+    contexts = []
+
+    result = engine.run_backtest(
+        "C",
+        pd.DataFrame([_signal("2025-01-02", "000001")]),
+        cache,
+        list(dates),
+        verbose=False,
+        risk_multiplier_fn=lambda context: contexts.append(context) or 1.0,
+    )
+
+    assert len(contexts) == len(dates)
+    assert contexts[0].previous_equity == config.INITIAL_CAPITAL
+    assert contexts[2].previous_equity == pytest.approx(result["risk_states"][1]["closing_equity"])
+    assert contexts[2].previous_peak >= contexts[2].previous_equity
+
+
+def test_explicit_atr_multiplier_does_not_mutate_config() -> None:
+    signal_day = pd.Timestamp("2025-01-02")
+    entry_day = pd.Timestamp("2025-01-03")
+    cache = {
+        "000001": {
+            "name": "ATR参数",
+            "df": _bars(
+                [
+                    {"date": signal_day, "open": 10, "high": 10.2, "low": 9.8, "close": 10, "atr": 1.0},
+                    {"date": entry_day, "open": 10, "high": 10.2, "low": 9.8, "close": 10, "atr": 0.1},
+                ]
+            ),
+        }
+    }
+
+    result = engine.run_backtest(
+        "C",
+        pd.DataFrame([_signal("2025-01-02", "000001")]),
+        cache,
+        [signal_day, entry_day],
+        verbose=False,
+        stop_atr_multiplier=2.0,
+    )
+
+    assert result["trades"][0]["R"] == pytest.approx(2.0)
+    assert config.MIN_STOP_ATR_MULT == 1.5
+    assert result["engine_semantics_version"] == "2.1"
+
+
+@pytest.mark.parametrize("value", [float("nan"), float("inf"), -0.1])
+def test_invalid_risk_multiplier_is_rejected(value: float) -> None:
+    with pytest.raises(ValueError, match="finite non-negative"):
+        engine.run_backtest(
+            "C",
+            pd.DataFrame(columns=["date", "code", "signal"]),
+            {},
+            [pd.Timestamp("2025-01-02")],
+            verbose=False,
+            risk_multiplier_fn=lambda _context: value,
+        )
