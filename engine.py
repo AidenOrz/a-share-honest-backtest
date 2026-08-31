@@ -204,12 +204,12 @@ def exit_C(pos: Position, bar: dict, df_slice, p: dict):
             if re20 > 0 and row["close"] < re20:
                 below += 1
         if below >= n:
-            if pos.remaining_shares >= pos.shares:  # 未减仓 → 先减半
-                sell = _round_lot(int(pos.shares * p["sell_first"]))
-                if sell > 0:
-                    return ("part", close, f"跌破EMA20_{n}日减半", sell)
-            else:
-                return ("all", close, "跌破EMA20清仓", pos.remaining_shares)
+            # 先减半, 再触发则清仓。减半批次取整为0(仓位<200股)时必须直接清仓,
+            # 否则 remaining>=shares 恒成立, EMA20退出路径永久失效
+            sell = _round_lot(int(pos.shares * p["sell_first"]))
+            if pos.remaining_shares >= pos.shares and 0 < sell < pos.remaining_shares:
+                return ("part", close, f"跌破EMA20_{n}日减半", sell)
+            return ("all", close, "跌破EMA20清仓", pos.remaining_shares)
     return None
 
 
@@ -449,6 +449,10 @@ def run_backtest(
             bar, _, _ = get_bar(pos.code, T)
             if bar is not None:
                 pos.last_close = bar["close"]
+                # T日新仓不进退出检查, 其入场日收盘价只能在这里并入最高收盘,
+                # 否则策略B移动止盈线和时间退出的1R判断会低估最高价
+                if bar["close"] > pos.highest_close:
+                    pos.highest_close = bar["close"]
             price = pos.last_close
             mtm += pos.remaining_shares * price
         equity_curve.append((T, mtm))

@@ -95,7 +95,7 @@ def main():
     # 2. 信号 (缓存)
     sig = _load_or_scan(cache, start, end, tag, args.rescan)
     sig_bt = sig[sig["signal"].isin(config.TRADEABLE_GRADES)]
-    print(f"可交易信号(S+A): {len(sig_bt)} 条")
+    print(f"可交易信号({'+'.join(config.TRADEABLE_GRADES)}): {len(sig_bt)} 条")
 
     # 基准净值
     bench_eq = metrics.benchmark_equity(benches[config.PRIMARY_BENCH], calendar)

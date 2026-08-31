@@ -344,3 +344,71 @@ def test_invalid_risk_multiplier_is_rejected(value: float) -> None:
             verbose=False,
             risk_multiplier_fn=lambda _context: value,
         )
+
+
+def test_entry_day_close_counts_toward_highest_close() -> None:
+    """入场日收盘价必须计入 highest_close, 否则策略B移动止盈线被低估。
+
+    信号日ATR=0.4 → stop=9.415, R=0.6, r1=10.615。入场日收盘11.0应成为最高收盘。
+    次日(01-06) high=10.7>=r1 触发保本, trail=max(ema20=9.0, 11.0-2.5*0.4)=10.0,
+    close=9.5<=10.0 触发移动止盈。旧代码漏记入场日收盘, highest=fill=10.015,
+    trail=max(9.0, 9.015)=9.015, 9.5>9.015 不触发, 仓位扛到01-07止损。
+    """
+    dates = pd.to_datetime(["2025-01-02", "2025-01-03", "2025-01-06", "2025-01-07"])
+    cache = {
+        "000001": {
+            "name": "入场日峰值样本",
+            "df": _bars(
+                [
+                    {"date": dates[0], "open": 10, "high": 10.2, "low": 9.8, "close": 10, "atr": 0.4, "ema_20": 10.0},
+                    {"date": dates[1], "open": 10, "high": 11.0, "low": 10.0, "close": 11.0, "atr": 0.4, "ema_20": 10.2},
+                    {"date": dates[2], "open": 10.5, "high": 10.7, "low": 9.45, "close": 9.5, "atr": 0.4, "ema_20": 9.0},
+                    {"date": dates[3], "open": 9.0, "high": 9.2, "low": 8.8, "close": 9.0, "atr": 0.4, "ema_20": 9.0},
+                ]
+            ),
+        }
+    }
+
+    result = engine.run_backtest(
+        "B",
+        pd.DataFrame([_signal("2025-01-02", "000001")]),
+        cache,
+        list(dates),
+        verbose=False,
+    )
+
+    assert len(result["trades"]) == 1
+    assert result["trades"][0]["exit_reason"] == "移动止盈"
+    assert result["trades"][0]["exit_date"] == "2025-01-06"
+
+
+def test_exit_c_ema20_exit_fires_for_small_positions(monkeypatch) -> None:
+    """仓位100股时减半批次取整为0, EMA20退出不能死锁, 必须直接清仓。"""
+    monkeypatch.setattr(config, "EQUAL_WEIGHT_AMOUNT", 10_900)  # fill≈100.15 → 100股
+    dates = pd.to_datetime(
+        ["2025-01-02", "2025-01-03"]
+        + [pd.Timestamp(2025, 1, d) for d in range(6, 20)]
+        + [pd.Timestamp(2025, 1, 20)]
+    )
+    rows = [
+        {"date": dates[0], "open": 100, "high": 100.2, "low": 99.8, "close": 100, "atr": 4.0, "ema_20": 100, "ema_60": 100},
+        {"date": dates[1], "open": 100, "high": 100.2, "low": 99.8, "close": 100, "atr": 4.0, "ema_20": 100, "ema_60": 100},
+    ]
+    for d in dates[2:]:
+        rows.append(
+            {"date": d, "open": 99, "high": 99.2, "low": 98.8, "close": 99, "atr": 4.0, "ema_20": 99.5, "ema_60": 95.0}
+        )
+    cache = {"000001": {"name": "小仓位样本", "df": _bars(rows)}}
+
+    result = engine.run_backtest(
+        "C",
+        pd.DataFrame([_signal("2025-01-02", "000001", close=100.0)]),
+        cache,
+        list(dates),
+        verbose=False,
+    )
+
+    assert len(result["trades"]) == 1
+    assert result["trades"][0]["exit_reason"] == "跌破EMA20清仓"
+    assert result["trades"][0]["exit_date"] == "2025-01-07"  # 连续2日收盘<EMA20后
+    assert result["open_positions"] == []
